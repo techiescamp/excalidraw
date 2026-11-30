@@ -248,8 +248,20 @@ const normal = (value) =>
     .trim()
     .toLowerCase()
     .replace(":", "/");
+// Text sometimes arrives HTML-escaped, which is how "AI &amp; ML" came to sit
+// beside "AI & ML" as a second category.
+const ENTITIES = {
+  "&amp;": "&",
+  "&lt;": "<",
+  "&gt;": ">",
+  "&quot;": '"',
+  "&#39;": "'",
+};
 const categoryValue = (value) => {
-  const category = String(value || "General").trim();
+  const category = String(value || "General")
+    .replace(/&(amp|lt|gt|quot|#39);/g, (entity) => ENTITIES[entity])
+    .replace(/\s+/g, " ")
+    .trim();
   if (!category || category.length > MAX_CATEGORY_LENGTH)
     fail(400, `Category must be 1–${MAX_CATEGORY_LENGTH} characters.`);
   return category;
@@ -407,6 +419,21 @@ export function installIcons(
     return Number(rows[0].used);
   };
 
+  // A category already in the library keeps the spelling it has. Typing
+  // "kubernetes" files the icon under "Kubernetes" rather than starting a
+  // second category that differs only in case.
+  const spellingOf = async (workspace, category) => {
+    const { rows } = await db.query(
+      `SELECT category FROM icons
+        WHERE (workspace_id=$1 OR shared) AND lower(category)=lower($2)
+        GROUP BY category
+        ORDER BY (category <> lower(category)) DESC, count(*) DESC, category
+        LIMIT 1`,
+      [workspace, category],
+    );
+    return rows[0]?.category || category;
+  };
+
   const store = async (
     workspace,
     set,
@@ -418,6 +445,7 @@ export function installIcons(
     category = "General",
     displayName = null,
   ) => {
+    category = await spellingOf(workspace, category);
     const used = await libraryBytes(workspace, set, name);
     if (used + body.length > MAX_WORKSPACE_LIBRARY_BYTES)
       fail(
@@ -718,10 +746,27 @@ export function installIcons(
       );
       const icon = rows[0];
       if (!icon) fail(404, "Icon not found.");
-      await permit(req.user, icon.workspace_id, "drawing.edit");
-      await db.query("DELETE FROM icons WHERE id=$1", [icon.id]);
-      // The image itself goes only when the last name pointing at it has gone,
-      // or deleting one of two names for the same logo would break the other.
+      // A tile in the library is one picture, and a picture saved under two
+      // names before duplicates were collapsed has two rows. Removing only
+      // the one asked for left the other, which the library then showed in
+      // its place: the icon looked as if it could not be deleted.
+      const names = icon.digest
+        ? (
+            await db.query(
+              `SELECT id,workspace_id FROM icons
+                WHERE digest=$1 AND (workspace_id=$2 OR shared)`,
+              [icon.digest, req.params.workspace],
+            )
+          ).rows
+        : [icon];
+      const owners = [...new Set(names.map((row) => row.workspace_id))];
+      // All or nothing: half a delete would bring the tile back too.
+      for (const owner of owners) await permit(req.user, owner, "drawing.edit");
+      await db.query("DELETE FROM icons WHERE id = ANY($1::uuid[])", [
+        names.map((row) => row.id),
+      ]);
+      // The image itself goes only when no name points at it any more — a
+      // workspace this one cannot see may still hold it.
       if (icon.digest)
         await db.query(
           `DELETE FROM icon_blobs
@@ -729,8 +774,9 @@ export function installIcons(
               AND NOT EXISTS (SELECT 1 FROM icons WHERE digest=$1)`,
           [icon.digest],
         );
-      await audit(db, req.user.id, "icons.delete", icon.workspace_id);
-      res.json({ ok: true });
+      for (const owner of owners)
+        await audit(db, req.user.id, "icons.delete", owner);
+      res.json({ ok: true, removed: names.length });
     },
   );
 
