@@ -167,6 +167,7 @@ before(async () => {
     "migration-017-icon-image-data.sql",
     "migration-018-shared-icons.sql",
     "migration-019-icon-dedupe.sql",
+    "migration-020-icon-category-spelling.sql",
   ])
     await db.query(
       await readFile(new URL("../" + file, import.meta.url), "utf8"),
@@ -2789,6 +2790,157 @@ test("private workspace backend", async (t) => {
           200,
         );
       }
+    },
+  );
+  // A picture of its own each time: a valid PNG with a few bytes after its
+  // end, which no reader looks at but which gives it a digest of its own.
+  const freshPicture = () =>
+    `data:image/png;base64,${Buffer.concat([
+      Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M/wn4ERRDAxgAAADm0CAUrpA5YAAAAASUVORK5CYII=",
+        "base64",
+      ),
+      crypto.randomBytes(8),
+    ]).toString("base64")}`;
+  await t.test("a category keeps one spelling", async () => {
+    // The category box was free text, so the live library grew "kubernetes"
+    // beside "Kubernetes" and "AI &amp; ML" beside "AI & ML".
+    const add = async (name, category) => {
+      const added = await call(`/workspaces/${workspace}/icons`, {
+        cookie: editor.cookie,
+        method: "POST",
+        body: { data_url: freshPicture(), display_name: name, category },
+      });
+      assert.equal(added.status, 201, JSON.stringify(added.body));
+      return added.body.icon;
+    };
+    const made = [
+      await add("Spelling one", "Spelling Check"),
+      await add("Spelling two", "spelling  check "),
+      await add("Spelling three", "SPELLING CHECK"),
+      await add("Spelling four", "Ops &amp; Spelling"),
+    ];
+    assert.deepEqual(
+      made.map((icon) => icon.category),
+      [
+        "Spelling Check",
+        "Spelling Check",
+        "Spelling Check",
+        "Ops & Spelling",
+      ],
+    );
+    const listed = await call(`/workspaces/${workspace}/icons?limit=1`, {
+      cookie: editor.cookie,
+    });
+    assert.deepEqual(
+      listed.body.categories.filter((item) => /spelling/i.test(item)),
+      ["Ops & Spelling", "Spelling Check"],
+    );
+    for (const icon of made)
+      await call(
+        `/workspaces/${workspace}/icons/${icon.set_name}/${icon.name}`,
+        { cookie: editor.cookie, method: "DELETE" },
+      );
+  });
+  await t.test(
+    "migration 020 folds the spellings already saved",
+    async () => {
+      const digest = crypto.randomBytes(32).toString("hex");
+      await db.query(
+        "INSERT INTO icon_blobs(digest,bytes,mime) VALUES($1,'x','image/png')",
+        [digest],
+      );
+      const categories = [
+        "Fold &amp; Test",
+        "fold test",
+        "fold test",
+        "Fold Test",
+        "Fold  Test",
+      ];
+      for (const [index, category] of categories.entries())
+        await db.query(
+          `INSERT INTO icons(workspace_id,set_name,name,mime,s3_key,digest,category)
+           VALUES($1,'uploads',$2,'image/png',NULL,$3,$4)`,
+          [workspace, `fold-${index}`, digest, category],
+        );
+      await db.query(
+        await readFile(
+          new URL("../migration-020-icon-category-spelling.sql", import.meta.url),
+          "utf8",
+        ),
+      );
+      const { rows } = await db.query(
+        "SELECT name,category FROM icons WHERE name LIKE 'fold-%' ORDER BY name",
+      );
+      assert.deepEqual(
+        rows.map((row) => row.category),
+        [
+          "Fold & Test",
+          // Written with capitals beats used more often.
+          "Fold Test",
+          "Fold Test",
+          "Fold Test",
+          "Fold Test",
+        ],
+      );
+      await db.query("DELETE FROM icons WHERE digest=$1", [digest]);
+      await db.query("DELETE FROM icon_blobs WHERE digest=$1", [digest]);
+    },
+  );
+  await t.test(
+    "deleting an icon removes the picture, under every name it has",
+    async () => {
+      const added = await call(`/workspaces/${workspace}/icons`, {
+        cookie: editor.cookie,
+        method: "POST",
+        body: {
+          data_url: freshPicture(),
+          display_name: "Twice named",
+          category: "Twicenamed",
+        },
+      });
+      assert.equal(added.status, 201, JSON.stringify(added.body));
+      const icon = added.body.icon;
+      // A second name for the same picture, as the library held before
+      // duplicates were collapsed. The library shows the two as one tile.
+      await db.query(
+        `INSERT INTO icons(workspace_id,set_name,name,mime,s3_key,digest,category,display_name,created_at)
+         SELECT workspace_id,set_name,'twice-named-older',mime,NULL,digest,category,display_name,created_at - interval '1 day'
+           FROM icons WHERE set_name=$1 AND name=$2`,
+        [icon.set_name, icon.name],
+      );
+      const tiles = async () =>
+        (
+          await call(`/workspaces/${workspace}/icons?category=Twicenamed`, {
+            cookie: editor.cookie,
+          })
+        ).body.icons;
+      const [tile] = await tiles();
+      assert.equal((await tiles()).length, 1, "one picture, one tile");
+
+      // Someone who may not edit cannot delete, and their attempt removes
+      // neither name.
+      const refused = await call(
+        `/workspaces/${workspace}/icons/${tile.set_name}/${tile.name}`,
+        { cookie: viewer.cookie, method: "DELETE" },
+      );
+      assert.equal(refused.status, 403, JSON.stringify(refused.body));
+      assert.equal((await tiles()).length, 1);
+
+      const removed = await call(
+        `/workspaces/${workspace}/icons/${tile.set_name}/${tile.name}`,
+        { cookie: editor.cookie, method: "DELETE" },
+      );
+      assert.equal(removed.status, 200, JSON.stringify(removed.body));
+      assert.equal(removed.body.removed, 2);
+      // The old code removed one row, and the tile came straight back under
+      // the other name.
+      assert.deepEqual(await tiles(), [], "the tile does not come back");
+      const left = await db.query(
+        "SELECT (SELECT count(*) FROM icons WHERE digest=$1)::int AS names, (SELECT count(*) FROM icon_blobs WHERE digest=$1)::int AS blobs",
+        [icon.digest],
+      );
+      assert.deepEqual(left.rows[0], { names: 0, blobs: 0 });
     },
   );
   await t.test(
