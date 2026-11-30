@@ -44,6 +44,8 @@ const IconLibrary = ({ workspace }: { workspace: string }) => {
     reference: string;
     x: number;
     y: number;
+    // Showing "Delete for everyone?" instead of the menu items.
+    confirming?: boolean;
   } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -177,17 +179,9 @@ const IconLibrary = ({ workspace }: { workspace: string }) => {
     if (!ownerWindow) {
       return;
     }
-    // The library is shared, so this takes the icon away from everyone. Worth
-    // asking before, not explaining after.
-    if (
-      !ownerWindow.confirm(
-        `Delete "${
-          icon.display_name || icon.name
-        }" from the icon library? Everyone loses it.`,
-      )
-    ) {
-      return;
-    }
+    // Asked first in the menu itself. Not with the browser's confirm(): a
+    // browser that suppresses page dialogs answers it "no" without showing
+    // anything, and the delete then did nothing at all.
     try {
       const response = await ownerWindow.fetch(
         `${API}/workspaces/${workspace}/icons/${encodeURIComponent(
@@ -455,40 +449,93 @@ const IconLibrary = ({ workspace }: { workspace: string }) => {
           role="menu"
           style={{ left: contextMenu.x, top: contextMenu.y }}
         >
-          <button
-            type="button"
-            role="menuitem"
-            disabled={inserting !== ""}
-            onClick={() => {
-              const icon = icons.find(
-                (item) =>
-                  `${item.set_name}/${item.name}` === contextMenu.reference,
-              );
-              setContextMenu(null);
-              if (icon) {
-                void insertIcon(icon);
-              }
-            }}
-          >
-            Add to canvas
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="app-icon-library-delete"
-            onClick={() => {
-              const icon = icons.find(
-                (item) =>
-                  `${item.set_name}/${item.name}` === contextMenu.reference,
-              );
-              setContextMenu(null);
-              if (icon) {
-                void removeIcon(icon);
-              }
-            }}
-          >
-            Delete from library
-          </button>
+          {contextMenu.confirming ? (
+            <div
+              className="app-icon-library-confirm"
+              role="alertdialog"
+              aria-label="Delete icon"
+            >
+              <p>
+                Delete "
+                {icons.find(
+                  (item) =>
+                    `${item.set_name}/${item.name}` === contextMenu.reference,
+                )?.display_name || contextMenu.reference}
+                " for everyone?
+              </p>
+              <div className="app-icon-library-confirm-actions">
+                <button
+                  type="button"
+                  autoFocus
+                  onClick={() => setContextMenu(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="app-icon-library-delete"
+                  onClick={() => {
+                    const icon = icons.find(
+                      (item) =>
+                        `${item.set_name}/${item.name}` ===
+                        contextMenu.reference,
+                    );
+                    setContextMenu(null);
+                    if (icon) {
+                      void removeIcon(icon);
+                    }
+                  }}
+                >
+                  Delete
+                </button>
+              </div>
+            </div>
+          ) : (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={inserting !== ""}
+                onClick={() => {
+                  const icon = icons.find(
+                    (item) =>
+                      `${item.set_name}/${item.name}` === contextMenu.reference,
+                  );
+                  setContextMenu(null);
+                  if (icon) {
+                    void insertIcon(icon);
+                  }
+                }}
+              >
+                Add to canvas
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="app-icon-library-delete"
+                onClick={() => {
+                  const panel = panelRef.current;
+                  // The question is larger than the menu; keep it on screen.
+                  const fit = (at: number, room?: number) =>
+                    Math.max(4, Math.min(at, room ?? at));
+                  setContextMenu({
+                    ...contextMenu,
+                    x: fit(
+                      contextMenu.x,
+                      panel ? panel.clientWidth - 212 : undefined,
+                    ),
+                    y: fit(
+                      contextMenu.y,
+                      panel ? panel.clientHeight - 132 : undefined,
+                    ),
+                    confirming: true,
+                  });
+                }}
+              >
+                Delete from library
+              </button>
+            </>
+          )}
         </div>
       )}
     </div>

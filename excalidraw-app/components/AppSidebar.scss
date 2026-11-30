@@ -179,6 +179,27 @@
     color: var(--color-danger, #c92a2a);
   }
 
+  // Deleting asks here rather than with the browser's confirm(), which some
+  // browsers suppress — answering "no" without ever showing it.
+  .app-icon-library-confirm {
+    width: 12.5rem;
+    padding: 0.375rem;
+
+    p {
+      margin: 0 0 0.625rem;
+      color: var(--color-text-primary);
+      font-size: 0.875rem;
+      line-height: 1.35;
+      overflow-wrap: anywhere;
+    }
+  }
+
+  .app-icon-library-confirm-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 0.375rem;
+  }
+
   .app-icon-library-context-menu {
     position: absolute;
     z-index: 2;
@@ -203,6 +224,19 @@
       &:hover:not(:disabled) {
         background: var(--button-hover-bg);
       }
+    }
+
+    .app-icon-library-confirm-actions button {
+      width: auto;
+      padding: 0.35rem 0.75rem;
+      border: 1px solid var(--default-border-color);
+      text-align: center;
+    }
+
+    // The menu's own button colour would otherwise win over the red that
+    // marks deleting as different from everything else in the menu.
+    .app-icon-library-delete {
+      color: var(--color-danger, #c92a2a);
     }
   }
 
